@@ -75,6 +75,7 @@ button{cursor:pointer}
 <select id="botDelay"><option value="2" selected>2 detik</option><option value="5">5 detik</option></select>
 <button class="btn" id="botBtn" onclick="toggleAutoComment()">Auto-komen: ON</button>
 <p id="botLog" class="muted">Bot: belum ada aktivitas.</p>
+<p class="muted">Mode: bot membalas setiap postingan terus-menerus selama Auto-komen ON. Matikan dengan tombol di atas untuk menghentikan bot.</p>
 <button class="btn secondary" onclick="loadAll()">Muat Ulang Forum</button>
 </div>
 <div class="card"><h2 style="margin:0">Antrean Admin</h2></div>
@@ -95,7 +96,6 @@ const KEY_STORE = "forum.supabase_anon_key.v1";
 const LOCAL_STORE = "forum.local.v1";
 const BOT_STORE = "forum.bot_index.v1";
 const BOT_AUTO_STORE = "forum.bot_autocomment.v1";
-const BOT_REPLIED_STORE = "forum.bot_replied.v1";
 const BOT_USED_STORE = "forum.bot_used.v1";
 const BOT_STOPWORDS = ["yang","dan","di","ke","dari","untuk","dengan","ini","itu","adalah","saya","kamu","dia","mereka","kita","tidak","bukan","sudah","akan","bisa","ada","atau","juga","pada","dalam","oleh","sebagai","lebih","sangat","kalau","jika","karena","agar","supaya","anda","kami","kalian","belum","masih","pernah","harus","jangan","sampai","antara","tentang","ketika","saat","sebelum","sesudah","tanpa","tapi","tetapi","namun","lalu","kemudian","sehingga","maupun","apakah","bagaimana","kenapa","mengapa","saja","pun","kah","lah","nya","mu","ku"];
 function loadUsedBot(){ try{ return JSON.parse(localStorage.getItem(BOT_USED_STORE)||"[]"); }catch(e){ return []; } }
@@ -104,38 +104,82 @@ function tokenizeKeywords(text){
   return String(text||"").toLowerCase().replace(/[^a-z0-9\s]/g," ").split(/\s+/).filter(function(w){ return w.length>=3 && BOT_STOPWORDS.indexOf(w)===-1; });
 }
 function keywordWeight(w){ if(w.length>=8) return 3; if(w.length>=5) return 2; return 1; }
-function pickBotComment(postText){
-  const keywords=tokenizeKeywords(postText);
+// Pecah teks jadi kalimat (titik / seru / tanya / baris baru).
+function splitSentences(text){
+  return String(text||"").split(/[.!?\n]+/).map(function(x){ return x.trim(); }).filter(function(x){ return x.length>0; });
+}
+// Pencocokan PER KALIMAT: tiap kalimat dinilai sendiri-sendiri terhadap tiap
+// komentar bot. Skor total komentar = skor kalimat TERBAIK-nya + 1 poin bonus
+// per kalimat lain yang juga cocok, supaya komentar yang cocok KUAT dengan
+// satu kalimat spesifik menang atas komentar yang cuma cocok samar-samar
+// dengan keseluruhan post. preferredSentence = indeks kalimat yang sedang
+// jadi giliran (untuk balasan berulang yang berganti topik kalimat).
+function pickBotComment(postText, excludeIndex, preferredSentence){
   if(!botData.length) return null;
-  if(!keywords.length){
-    const idx=botIndex % botData.length;
-    return {text:botData[idx].text||"", index:idx, score:0, fallback:true};
-  }
+  const sentences=splitSentences(postText);
   const used=loadUsedBot();
-  const scored=[];
-  botData.forEach(function(item,i){
+  function commentTokens(item){
     const tokens={};
     tokenizeKeywords(item.text||"").forEach(function(t){ tokens[t]=1; });
-    let score=0;
-    keywords.forEach(function(k){ if(tokens[k]) score+=keywordWeight(k); });
-    if(score>0) scored.push({i:i, score:score});
-  });
-  if(!scored.length){
-    const idx=botIndex % botData.length;
-    return {text:botData[idx].text||"", index:idx, score:0, fallback:true};
+    return tokens;
   }
-  scored.sort(function(a,b){ return b.score-a.score; });
-  const bestScore=scored[0].score;
-  const unusedBest=scored.filter(function(s){ return used.indexOf(s.i)===-1; });
-  const chosen=(unusedBest.length?unusedBest[0]:scored[0]);
-  return {text:botData[chosen.i].text||"", index:chosen.i, score:chosen.score, fallback:false};
+  function scoreSentence(tokens, kws){
+    let sc=0;
+    kws.forEach(function(k){ if(tokens[k]) sc+=keywordWeight(k); });
+    return sc;
+  }
+  function choose(scored){
+    if(!scored.length) return null;
+    const pool=scored.filter(function(x){ return x.i!==excludeIndex; });
+    const cand=pool.length?pool:scored;
+    cand.sort(function(a,b){ return b.score-a.score; });
+    const unused=cand.filter(function(x){ return used.indexOf(x.i)===-1; });
+    return unused.length?unused[0]:cand[0];
+  }
+  function fallbackPick(){
+    let idx=botIndex % botData.length;
+    if(idx===excludeIndex) idx=(idx+1)%botData.length;
+    return {text:botData[idx].text||"", index:idx, score:0, fallback:true, sentence:-1};
+  }
+  // 1) Kalimat yang sedang jadi giliran dulu.
+  if(preferredSentence!=null && sentences[preferredSentence]){
+    const kws=tokenizeKeywords(sentences[preferredSentence]);
+    if(kws.length){
+      const scored=[];
+      botData.forEach(function(item,i){
+        const sc=scoreSentence(commentTokens(item), kws);
+        if(sc>0) scored.push({i:i, score:sc});
+      });
+      const chosen=choose(scored);
+      if(chosen) return {text:botData[chosen.i].text||"", index:chosen.i, score:chosen.score, fallback:false, sentence:preferredSentence};
+    }
+  }
+  // 2) Global per kalimat: skor total = kalimat terbaik + bonus kalimat lain.
+  if(!sentences.length) return fallbackPick();
+  const sentKws=sentences.map(function(x){ return tokenizeKeywords(x); });
+  if(!sentKws.some(function(k){ return k.length; })) return fallbackPick();
+  const scored=[];
+  botData.forEach(function(item,i){
+    const tokens=commentTokens(item);
+    const per=sentKws.map(function(k){ return scoreSentence(tokens,k); });
+    const best=Math.max.apply(null, per);
+    if(best<=0) return;
+    const extra=per.filter(function(x){ return x>0; }).length-1;
+    scored.push({i:i, score:best+extra});
+  });
+  const chosen=choose(scored);
+  if(!chosen) return fallbackPick();
+  return {text:botData[chosen.i].text||"", index:chosen.i, score:chosen.score, fallback:false, sentence:-1};
 }
 let model = null, botData = [], posts = [], comments = [], botIndex = 0;
 let botReplies = 0;
+let botRoundRobinIdx = 0;
+const lastPickByPost = {};
+const sentenceIdxByPost = {};
 let botPollTimer = null;
 let botPolling = false;
 // Antrean berurutan untuk semua balasan bot: dua pemicu yang bersamaan tidak
-// boleh saling menimpa daftar balasan (BOT_REPLIED_STORE / BOT_USED_STORE).
+// boleh saling menimpa daftar balasan (BOT_USED_STORE).
 let botQueue = Promise.resolve();
 // render() tidak boleh mematikan bot: satu kegagalan tampil tidak boleh
 // menggagalkan pemicu balasan maupun polling. Semua pemanggil render memakai
@@ -145,11 +189,6 @@ function safeRender(){
 }
 const botPending = new Set();
 let autoComment = localStorage.getItem(BOT_AUTO_STORE) !== "off";
-function loadReplied(){
-  try{ return JSON.parse(localStorage.getItem(BOT_REPLIED_STORE)||"[]"); }catch(e){ return []; }
-}
-function saveReplied(list){ localStorage.setItem(BOT_REPLIED_STORE, JSON.stringify(list)); }
-function hasBotComment(postId){ const id=String(postId); return comments.some(function(c){ return String(c.post_id)===id && c.author==="BotSimulasi"; }); }
 function updateBotStatus(){
   const b=document.getElementById("botBtn");
   if(b) b.textContent = autoComment ? "Auto-komen: ON" : "Auto-komen: OFF";
@@ -244,20 +283,19 @@ async function loadAll(){
   safeRender();
   try{ maybeAutoReplyOnLoad(); }catch(e){ botLog("Auto-balas saat muat gagal: "+e.message); }
 }
-function unrepliedPosts(){
-  const replied=loadReplied();
+// Bot TERUS-MENERUS: semua postingan (bukan bot) adalah target balasan,
+// tanpa batas 1x per post. Penanda 'sudah dibalas' yang dulu memblokir
+// balasan kedua sudah dihapus dari jalur bot.
+function allBotPosts(){
   return posts.filter(function(p){
     if(p.author==="BotSimulasi") return false;
-    if(hasBotComment(p.id)) return false;
-    if(replied.indexOf(String(p.id))!==-1 && hasBotComment(p.id)) return false;
-    if(replied.indexOf(String(p.id))!==-1) return false;
     if(botPending.has(String(p.id))) return false;
     return true;
   });
 }
 function maybeAutoReplyOnLoad(){
   if(!autoComment || !botData.length) return;
-  const pending=unrepliedPosts();
+  const pending=allBotPosts();
   if(!pending.length) return;
   const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
   pending.forEach(function(p,i){
@@ -279,20 +317,19 @@ async function pollBotReplies(){
       try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }catch(e){ botLog("Polling: gagal memuat komentar: "+e.message); }
       try{ posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc"); }catch(e){ botLog("Polling: gagal memuat post: "+e.message); }
     }
-    // render tidak boleh menggagalkan loop balasan: tampilkan sebisanya,
-    // lalu tetap proses SEMUA post yang belum dibalas dari data di memori.
     safeRender();
-    let pending=[];
-    try{ pending=unrepliedPosts(); }catch(e){ botLog("Polling: gagal mencari post tanpa balasan: "+e.message); return; }
-    if(!pending.length) return;
-    const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
-    for(let i=0;i<pending.length;i++){
-      if(!autoComment) break;
-      try{
-        await new Promise(function(res){ setTimeout(res, i===0?0:delay); });
-        await botReplyToPost(pending[i].id);
-      }catch(e){ botLog("Polling: gagal membalas post "+String(pending[i].id).slice(0,8)+": "+e.message); }
-    }
+    if(!autoComment) return;
+    let targets=[];
+    try{ targets=allBotPosts(); }catch(e){ botLog("Polling: gagal mencari post: "+e.message); return; }
+    if(!targets.length) return;
+    // Round-robin: SATU balasan per tick (5 detik), giliran berputar antar
+    // post, supaya Supabase tidak dibanjiri dan tiap post terus mendapat
+    // balasan bergiliran selama Auto-komen ON.
+    if(botRoundRobinIdx>=targets.length) botRoundRobinIdx=0;
+    const target=targets[botRoundRobinIdx % targets.length];
+    botRoundRobinIdx++;
+    try{ await botReplyToPost(target.id); }
+    catch(e){ botLog("Polling: gagal membalas post "+String(target.id).slice(0,8)+": "+e.message); }
   }finally{ botPolling=false; }
 }
 function render(){
@@ -319,7 +356,7 @@ function render(){
       }).join("")+'</div>'
       +'<label>Komentar</label><input id="c-'+p.id+'" placeholder="Tulis komentar...">'
       +'<button class="btn" onclick="addComment(\''+p.id+'\')">Cek Toxic &amp; Kirim Komentar</button>'
-      +(hasBotComment(p.id) ? '' : '<button class="btn secondary" onclick="requestBotComment(\''+p.id+'\')">Minta bot komen</button>');
+      +'<button class="btn secondary" onclick="requestBotComment(\''+p.id+'\')">Minta bot komen</button>';
     box.appendChild(div);
   });
   const mod=document.getElementById("adminList"); mod.innerHTML="";
@@ -413,7 +450,6 @@ function scheduleBotReply(postId){
   setTimeout(function(){ botReplyToPost(postId); }, delay);
 }
 function requestBotComment(postId){
-  if(hasBotComment(postId)){ alert("Bot sudah mengomentari post ini."); return; }
   botReplyToPost(postId);
 }
 // Semua balasan bot lewat satu antrean berurutan (botQueue): pemicu yang
@@ -426,15 +462,25 @@ function botReplyToPost(postId){
 }
 async function botReplyToPostInner(postId){
   postId=String(postId);
+  // Satu-satunya saklar berhenti: Auto-komen OFF.
+  if(!autoComment) return;
   if(!botData.length){ alert("Data bot belum termuat (bot_comments.json)."); return; }
   if(botPending.has(postId)) return;
-  if(hasBotComment(postId)) return;
-  const replied=loadReplied();
-  if(replied.indexOf(postId)!==-1) return;
   botPending.add(postId);
   try{
     const post=posts.find(function(x){ return String(x.id)===postId; });
-    const picked=pickBotComment(post ? ((post.title||"")+" "+(post.body||"")) : "");
+    const postText=post ? ((post.title||"")+" "+(post.body||"")) : "";
+    // Balasan berulang berganti kalimat: balasan ke-1 cocok kalimat 1,
+    // balasan ke-2 cocok kalimat 2, dst (berputar bila kalimat habis).
+    const sents=splitSentences(postText);
+    let pref=null;
+    if(sents.length>1){
+      const last=sentenceIdxByPost[postId];
+      pref=(last==null?0:(last+1)%sents.length);
+      sentenceIdxByPost[postId]=pref;
+    }
+    const picked=pickBotComment(postText, lastPickByPost[postId], pref);
+    if(picked) lastPickByPost[postId]=picked.index;
     if(!picked){ botPending.delete(postId); return; }
     const text=picked.text||"";
     const r=checkText(text);
@@ -454,8 +500,6 @@ async function botReplyToPostInner(postId){
     if(picked.fallback){ botIndex++; localStorage.setItem(BOT_STORE,String(botIndex)); }
     const used=loadUsedBot();
     if(used.indexOf(picked.index)===-1){ used.push(picked.index); if(used.length>=botData.length) used.splice(0, used.length-botData.length+1); saveUsedBot(used); }
-    const replied2=loadReplied();
-    if(replied2.indexOf(postId)===-1){ replied2.push(postId); saveReplied(replied2); }
     botReplies++; updateBotStatus();
     botLog("Bot membalas post "+postId.slice(0,8)+" — total balasan bot: "+botReplies);
     safeRender();
@@ -466,8 +510,8 @@ function toggleAutoComment(){
   autoComment=!autoComment;
   localStorage.setItem(BOT_AUTO_STORE, autoComment ? "on" : "off");
   updateBotStatus();
-  if(autoComment){ maybeAutoReplyOnLoad(); startBotPolling(); pollBotReplies(); }
-  else { stopBotPolling(); }
+  if(autoComment){ botLog("Bot dinyalakan — membalas terus-menerus sampai dimatikan."); maybeAutoReplyOnLoad(); startBotPolling(); pollBotReplies(); }
+  else { stopBotPolling(); botLog("Bot dimatikan (OFF) — tidak ada balasan baru sampai dinyalakan lagi."); }
 }
 async function addComment(postId){
   const el=document.getElementById("c-"+postId); const text=(el.value||"").trim();

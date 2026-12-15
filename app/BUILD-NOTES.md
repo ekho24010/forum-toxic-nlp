@@ -2,6 +2,60 @@
 
 Terakhir diperbarui: 15 Des 2026. Proyek: `~/workspace/forum-apk/`
 
+## STATUS: bot membalas TERUS-MENERUS + pencocokan komentar PER KALIMAT (15 Des 2026)
+
+- Anon key tetap tertanam di `www/config.js` (tidak diubah, nilainya tidak ditulis di dokumen ini).
+
+## Hasil akhir (APK debug — siap sideload, 15 Des 2026, revisi bot terus-menerus + per kalimat)
+
+- **APK:** `~/workspace/forum-apk/android/app/build/outputs/apk/debug/app-debug.apk`
+- **Ukuran:** 4.062.881 byte (~3,9 MB)
+- **SHA-256:** `2cece24e288a55cc10bdb967ad53104662060e099c10b7b12d34ef9c03bb62d7`
+- **Paket:** `id.forum.nlp.app`, versionCode 1, versionName 1.0, label `Forum Toxic`
+- **SDK:** minSdk 23, targetSdk 35, compileSdk 35
+- **Build:** `gradle clean assembleDebug` — **BUILD SUCCESSFUL** (1m 0d), setelah `npx cap sync android`
+- **Tanda tangan:** apksigner verify — **Verifies**, v1 true, v2 true (v3/v4 false, normal untuk debug signing), 1 signer
+- **zipalign:** `zipalign -c -v 4` — **Verification succesful**
+- **Izin di APK:** `android.permission.INTERNET` + izin internal Capacitor
+- **Isi APK:** 446 file, 9.577.270 byte uncompressed; `assets/public/index.html` 29.723 byte (md5 `d0d13fa48d41b1a2da9426d019f8f088`, sama persis www = Android = APK); `assets/public/config.js` 627 byte (md5 `afa365ec3eafb771f12c1cb4ef98687e`, sama seperti build sebelumnya, key tidak berubah); `assets/public/logo-f.svg`, `toxic_model_js.json`, `bot_comments.json` lengkap; grep di index.html dalam APK: `splitSentences` 3x, `preferredSentence` 6x, `sentenceIdxByPost` 3x, `botRoundRobinIdx` 5x, `allBotPosts` 3x, "Hapus Postingan" 3x, "Hapus Komentar" 2x, `safeRender` 11x, `BOT_REPLIED_STORE` 0x, `hasBotComment` 0x
+- **Sintaks JS:** `node --check` lolos untuk script inline dalam APK (25.018 byte) dan `config.js`
+
+## Perilaku bot baru (klarifikasi pengguna 15 Des 2026 08:47 WIB)
+
+- **Bot membalas TERUS-MENERUS, bukan 1x per post.** Selama Auto-komen ON, setiap postingan dibalas bot berulang-ulang tanpa henti. Satu-satunya cara menghentikan bot adalah admin menekan tombol Auto-komen: OFF di Admin — saat OFF, polling berhenti dan tidak ada balasan baru sama sekali. Saat dinyalakan lagi (ON), bot langsung lanjut membalas.
+- **Cara kerja (round-robin):** tiap tick polling 5 detik bot membalas SATU postingan, giliran berputar antar post (`botRoundRobinIdx`), supaya Supabase tidak dibanjiri puluhan komentar dalam satu tick. Balasan pertama untuk post baru tetap memakai jeda `botDelay` yang dipilih admin (2/5 detik, via `scheduleBotReply`). Semua balasan tetap lewat antrean berurutan `botQueue`, `safeRender()`, dan `startBotPolling()` di awal `loadAll` dipertahankan.
+- **Penghalang 1x per post DIHAPUS:** `hasBotComment()` dan `BOT_REPLIED_STORE` (`forum.bot_replied.v1`) beserta `loadReplied()`/`saveReplied()` dan `unrepliedPosts()` sudah tidak ada di kode (grep 0x di APK). Penggantinya `allBotPosts()` — semua postingan bukan bot adalah target balasan. Tombol "Minta bot komen" kini selalu tampil di tiap post (tidak lagi disembunyikan untuk post yang sudah dibalas bot). Di kartu Bot Admin ada penjelasan mode: "bot membalas setiap postingan terus-menerus selama Auto-komen ON", dan `#botLog` mencatat saat bot dimatikan/dinyalakan.
+- **Tiap balasan memakai komentar yang berbeda / relevan:** `pickBotComment` memakai `lastPickByPost` (komentar terakhir per post) sebagai pengecualian, jadi balasan berurutan untuk post yang sama tidak mengulang komentar yang sama bila ada pilihan lain.
+
+## Pencocokan komentar bot PER KALIMAT (permintaan pengguna 15 Des 2026 08:49 WIB)
+
+- Isi post (judul + body) dipecah jadi kalimat-kalimat oleh `splitSentences()` (pisah titik / tanda seru / tanda tanya / baris baru). Tiap kalimat diambil kata kuncinya sendiri (huruf kecil, buang tanda baca, kata minimal 3 huruf, buang stopword Indonesia yang sudah ada).
+- Untuk tiap komentar bot di `bot_comments.json`, skor dihitung PER KALIMAT (jumlah kata kunci kalimat itu yang muncul di komentar, bobot kata panjang >=8 huruf = 3, >=5 huruf = 2, sisanya 1, seperti sebelumnya). **Skor total komentar = skor kalimat TERBAIK-nya + 1 poin bonus per kalimat lain yang juga cocok.** Jadi komentar yang cocok KUAT dengan satu kalimat spesifik menang atas komentar yang cuma cocok samar-samar dengan keseluruhan post.
+- **Giliran kalimat pada balasan berulang:** karena bot kini membalas terus-menerus, tiap balasan memakai kalimat berikutnya yang belum dibalas (`sentenceIdxByPost`, berputar bila kalimat habis) — balasan ke-1 cocok dengan kalimat 1, balasan ke-2 cocok dengan kalimat 2, dst. Bila kalimat yang sedang jadi giliran tidak punya komentar yang cocok, bot jatuh kembali ke skor global per kalimat. Bila tidak ada kata kunci yang cocok di kalimat mana pun, baru fallback ke komentar berikutnya secara berurutan (`botIndex`) seperti sebelumnya.
+- Komentar yang dipilih tetap dicek model toxic seperti biasa dan skornya tetap ditampilkan.
+
+## Hasil uji Node (harness, inline JS asli + Supabase palsu)
+
+- **Per kalimat** (`/tmp/test_bot_sentence.js`): post 2 kalimat — kalimat 1 tentang KPAI/survey, kalimat 2 tentang Jokowi/politik. **ALL PASS** — balasan ke-1 topik KPAI ("pertanyaannya KPAI MELAKUKAN SURVEY NGGAK…"), balasan ke-2 topik Jokowi, balasan berurutan bergantian KPAI -> Jokowi -> KPAI -> Jokowi -> KPAI -> Jokowi (total 6 balasan), kedua topik muncul; OFF: total tetap 6 setelah 3 tick + 3 detik; ON lagi: total naik jadi 7.
+- **Terus-menerus / regresi** (`/tmp/test_bot_continuous.js`): **ALL PASS** — 2 post, setelah balasan pertama masing-masing 1 balasan bot, setelah 6 tick polling masing-masing 4 balasan bot (total 8), tidak ada 2 balasan berurutan yang teksnya sama di post yang sama; OFF: total tetap 8; ON lagi: total naik jadi 9.
+
+## Cara uji di tablet
+
+1. Instal APK baru ini (timpa yang lama).
+2. Bot terus-menerus: buat post 1 — bot membalas, lalu TERUS membalas lagi tiap beberapa detik selama Auto-komen ON (lihat jumlah komentar bot di post itu terus bertambah). Buat post 2 — bot membalas post 1 dan post 2 bergiliran.
+3. Matikan bot: tab Admin → tekan tombol Auto-komen sampai jadi OFF — balasan bot berhenti total (tidak ada komentar bot baru). Nyalakan lagi (ON) — balasan bot lanjut lagi.
+4. Per kalimat: buat post 2 kalimat dengan topik berbeda (misal kalimat 1 tentang KPAI/survey, kalimat 2 tentang Jokowi/politik) — balasan pertama harus menyebut topik kalimat 1, balasan berikutnya berganti ke topik kalimat 2, lalu berputar lagi.
+5. Hapus Postingan / Hapus Komentar di Admin dan Antrean Admin toxic tetap seperti sebelumnya.
+
+## GitHub
+
+- Aturan pengguna 15 Des 2026 08:27 WIB: repo `ekho24010/forum-toxic-nlp` SELALU di-update dengan kode terbaru setiap ada perubahan, setelah rebuild APK selesai.
+- Staging sudah diperbarui di `~/workspace/forum-toxic-nlp/` (`app/www/index.html` + `app/BUILD-NOTES.md` versi baru; `config.js` berisi key asli TIDAK ikut — hanya `config.example.js`). **Push snapshot ke GitHub masih harus dijalankan (oleh parent agent)** — belum di-push dari sesi ini.
+
+# Forum Toxic — Build APK Android (Capacitor)
+
+Terakhir diperbarui: 15 Des 2026. Proyek: `~/workspace/forum-apk/`
+
 ## STATUS: perbaikan bot "hanya komen sekali" + menu Hapus Postingan / Hapus Komentar (15 Des 2026)
 
 - Anon key tetap tertanam di `www/config.js` (tidak diubah, nilainya tidak ditulis di dokumen ini).
