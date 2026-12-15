@@ -2,6 +2,68 @@
 
 Terakhir diperbarui: 15 Des 2026. Proyek: `~/workspace/forum-apk/`
 
+## STATUS: perbaikan bot "hanya komen sekali" + menu Hapus Postingan / Hapus Komentar (15 Des 2026)
+
+- Anon key tetap tertanam di `www/config.js` (tidak diubah, nilainya tidak ditulis di dokumen ini).
+
+## Hasil akhir (APK debug — siap sideload, 15 Des 2026, revisi perbaikan bot + menu hapus)
+
+- **APK:** `~/workspace/forum-apk/android/app/build/outputs/apk/debug/app-debug.apk`
+- **Ukuran:** 4.061.899 byte (~3,9 MB)
+- **SHA-256:** `efdd5492bc4bc18a035fce725dcd84a5b2808fdbf18d64287008117f29edf0ea`
+- **Paket:** `id.forum.nlp.app`, versionCode 1, versionName 1.0, label `Forum Toxic`
+- **SDK:** minSdk 23, targetSdk 35, compileSdk 35
+- **Build:** `gradle clean assembleDebug` — **BUILD SUCCESSFUL** (1m 14d), setelah `npx cap sync android`
+- **Tanda tangan:** apksigner verify — **Verifies**, v1 true, v2 true (v3/v4 false, normal untuk debug signing), 1 signer
+- **zipalign:** `zipalign -c -v 4` — **Verification succesful**
+- **Izin di APK:** `android.permission.INTERNET` + izin internal Capacitor
+- **Isi APK:** 446 file, 9.575.186 byte uncompressed; `assets/public/index.html` 27.665 byte (md5 `c67010d8ddeb8f3eaa06a8abb58a294f`, sama persis www = Android = APK); `assets/public/config.js` 627 byte (key tidak berubah); `assets/public/logo-f.svg`, `toxic_model_js.json`, `bot_comments.json` lengkap; grep di index.html dalam APK: "Hapus Postingan" 3x, "Hapus Komentar" 2x, `toggleDelList` 3x, `renderAdminDeleteLists` 3x, `confirmDeletePost` 2x, `confirmDeleteComment` 2x, `botQueue` 5x, `safeRender` 11x, `startBotPolling` 4x, `pollBotReplies` 3x; nama lama "Semua Post — Hapus Post" / "Semua Komentar — Hapus Komentar" 0x
+- **Sintaks JS:** `node --check` lolos untuk script inline (23.085 byte) dan `config.js`
+
+## Akar masalah bot "hanya komen sekali" (laporan pengguna 15 Des 2026 08:19 WIB)
+
+- Dicek dulu data nyata Supabase: hanya ada 1 post ("Kenapa korupsi merajalela?", 08:16 WIB) dan 1 komentar bot 3 detik kemudian — balasan pertama memang jalan. APK lama juga diverifikasi berisi kode polling (`setInterval(pollBotReplies, 5000)` ada di dalam APK, md5 www = APK).
+- Uji happy path dengan harness Node (inline JS asli + Supabase palsu in-memory): **LOLOS 6/6** — 5 post berurutan masing-masing dibalas bot 1x, lalu reload + post ke-6 juga dibalas, tanpa duplikat. Jadi logika balasannya sendiri tidak salah di jalur normal; model JS juga dicek konsisten (vocab/coef/idf masing-masing 800, tanpa NaN).
+- Akar masalah yang ditemukan: **semua pemicu bot digantung pada `render()` yang harus berhasil dulu** — (1) `loadAll`: `render()` → `maybeAutoReplyOnLoad()` → `startBotPolling()`, jadi satu kegagalan render saat muat membuat polling tidak pernah jalan; (2) `checkAndPost`: `render()` → `scheduleBotReply()`, jadi kegagalan render menelan pemicu bot untuk post itu; (3) `pollBotReplies`: refetch → `render()` → hitung post tanpa balasan → loop balasan, jadi kegagalan render menggugurkan satu tick polling sebelum ada balasan. Satu kegagalan tampil saja cukup membuat bot diam setelah balasan pertama.
+- Dibuktikan dengan fault injection pada kode lama (harness `/tmp/test_bot5_faults.js`, setter `innerHTML` #posts dibuat melempar setelah 3x): kode lama menghasilkan balasan **[1,0,0]** lalu `loadAll` ikut crash saat reload sehingga polling mati — persis laporan pengguna. Variabel lain diuji dan BUKAN penyebab: insert komentar dengan representasi kosong (`POST` balik `[]`) tetap lolos 4/4 di kode lama.
+- Dua kerapuhan lain: `botLog()` menulis ke elemen `#botLog` yang TIDAK ADA di HTML (dihapus saat bersih-bersih v3), jadi semua error bot tidak terlihat pengguna; dan dua balasan bot yang berjalan bersamaan bisa saling menimpa `BOT_REPLIED_STORE` / `BOT_USED_STORE` (read-modify-write).
+
+## Perbaikan bot (revisi ini)
+
+- **`safeRender()`**: semua pemanggil `render()` kini memakai `safeRender()` — kegagalan tampil ditangkap, dicatat ke status bot, dan tidak menggagalkan apa pun.
+- **`loadAll`**: `startBotPolling()` dipanggil PALING AWAL, sebelum muat data dan sebelum render, jadi polling jalan apa pun yang terjadi; muat post dan komentar masing-masing dengan try sendiri (gagal satu sisi tidak membuang data sisi lain); tidak ada lagi `alert()` yang memblokir JS saat muat gagal — diganti status bot yang terlihat.
+- **`checkAndPost`**: `scheduleBotReply()` dipanggil SEBELUM render, jadi pemicu bot tidak bisa ditelan kegagalan render.
+- **`pollBotReplies`**: refetch + render dibungkus try sendiri; loop tetap memproses SEMUA post tanpa balasan dari data di memori walau refetch/render gagal; tiap balasan dibungkus try sendiri supaya satu post yang gagal tidak menghentikan post berikutnya.
+- **Antrean bot (`botQueue`)**: semua balasan bot (`botReplyToPost`) kini lewat satu promise chain berurutan — timer 2 detik, polling 5 detik, dan tombol manual tidak lagi berjalan bersamaan. Setelah insert berhasil, komentar diambil ulang dari server (best-effort) supaya state memakai baris asli walau PostgREST tidak mengembalikan representasi insert.
+- **Status bot terlihat**: elemen `#botLog` kini ADA di kartu Bot Auto-Komen (Admin) — menampilkan jam + aksi bot terakhir ("Bot membalas post … — total balasan bot: N") dan pesan error terakhir, bukan lagi diam.
+
+## Menu hapus baru di Admin (permintaan pengguna 15 Des 2026 08:26 WIB)
+
+- Di tab Admin, di bawah Antrean Admin, ada kartu baru **"Hapus Postingan & Komentar"** dengan 2 tombol: **Hapus Postingan** dan **Hapus Komentar**. Nama menunya persis itu — tidak ada lagi nama panjang "Semua Post — Hapus Post" / "Semua Komentar — Hapus Komentar".
+- **Hapus Postingan**: menekan tombol membuka/menutup daftar SEMUA postingan (terbaru dulu, tiap item judul + penulis + skor toxic) dengan tombol Hapus per postingan. Konfirmasi dulu ("Hapus postingan ini? Komentar di postingan ini ikut terhapus."), lalu DELETE `/rest/v1/forum_posts?id=eq.<id>` bila online (komentar ikut terhapus via cascade server) atau hapus lokal bila offline. Daftar langsung ter-refresh.
+- **Hapus Komentar**: menekan tombol membuka/menutup daftar SEMUA komentar (terbaru dulu, tiap item teks + penulis + nama post-nya + skor toxic) dengan tombol Hapus per komentar. Konfirmasi dulu (dengan cuplikan 80 karakter), lalu DELETE `/rest/v1/forum_comments?id=eq.<id>` bila online atau hapus lokal bila offline. Daftar langsung ter-refresh.
+- Menu ini hanya ada di Admin, bukan di Forum utama. Antrean Admin toxic dengan Hapus / Pulihkan tetap dipertahankan. Daftar hapus ikut ter-refresh tiap `render()` selama menunya terbuka.
+
+## Hasil uji Node (harness, inline JS asli + Supabase palsu in-memory)
+
+- **Happy path** (`/tmp/test_bot5.js`): **PASS 6/6** — 5 post berurutan masing-masing 1 balasan bot, reload, post ke-6 dibalas, post 1–5 tidak dibalas lagi. Tanpa duplikat.
+- **Tanpa fault + uji menu hapus** (`/tmp/test_bot5_faults.js`): **PASS 4/4** balasan bot; daftar Hapus Postingan menampilkan 4 item; setelah Hapus Postingan, post hilang DAN komentarnya ikut hilang (cascade); daftar Hapus Komentar menampilkan 3 item; setelah Hapus Komentar, komentar hilang, post-nya tetap ada.
+- **Fault render** (`FAULT_RENDER_AFTER=3`, kode lama menghasilkan [1,0,0] + crash): kode baru **PASS [1,1,1,1]** — bot tetap membalas semua post walau render gagal terus-menerus.
+- **Fault representasi kosong** (`FAULT_EMPTY_REPR=1`, insert komentar balik `[]`): kode baru **PASS [1,1,1,1]** + uji menu hapus lolos.
+
+## Cara uji di tablet
+
+1. Instal APK baru ini (timpa yang lama).
+2. Bot: buat post 1, tunggu 2–3 detik — bot membalas. Buat post 2 dan post 3 — bot membalas masing-masing. Tutup lalu buka lagi aplikasi, buat post 4 — bot tetap membalas; post lama tidak dibalas 2x. Lihat baris status di kartu Bot Auto-Komen (Admin) bila bot gagal — pesannya tampil di sana.
+3. Hapus Postingan: tab Admin → tekan **Hapus Postingan** → daftar semua postingan muncul → Hapus di satu postingan → konfirmasi → postingan dan komentarnya hilang.
+4. Hapus Komentar: tab Admin → tekan **Hapus Komentar** → daftar semua komentar muncul → Hapus di satu komentar → konfirmasi → komentar hilang, postingannya tetap ada.
+5. Antrean Admin toxic (Hapus / Pulihkan) tetap ada dan tetap jalan.
+
+## GitHub
+
+- Aturan pengguna 15 Des 2026 08:27 WIB: repo `ekho24010/forum-toxic-nlp` SELALU di-update dengan kode terbaru setiap ada perubahan, setelah rebuild APK selesai.
+- Staging sudah diperbarui di `~/workspace/forum-toxic-nlp/` (`app/www/index.html` + `app/BUILD-NOTES.md` versi baru). **Push snapshot ke GitHub masih harus dijalankan (oleh parent agent)** — belum di-push dari sesi ini.
+
 ## STATUS: hapus Admin + komen bot sesuai isi post (15 Des 2026)
 
 - Anon key tetap tertanam di `www/config.js` (tidak diubah, nilainya tidak ditulis di dokumen ini).

@@ -74,10 +74,18 @@ button{cursor:pointer}
 <label>Jeda balasan bot (detik)</label>
 <select id="botDelay"><option value="2" selected>2 detik</option><option value="5">5 detik</option></select>
 <button class="btn" id="botBtn" onclick="toggleAutoComment()">Auto-komen: ON</button>
+<p id="botLog" class="muted">Bot: belum ada aktivitas.</p>
 <button class="btn secondary" onclick="loadAll()">Muat Ulang Forum</button>
 </div>
 <div class="card"><h2 style="margin:0">Antrean Admin</h2></div>
 <div id="adminList"></div>
+<div class="card">
+<h2 style="margin:0">Hapus Postingan &amp; Komentar</h2>
+<button class="btn secondary" onclick="toggleDelList('posts')">Hapus Postingan</button>
+<button class="btn secondary" onclick="toggleDelList('comments')">Hapus Komentar</button>
+</div>
+<div id="adminDelPosts" class="hidden"></div>
+<div id="adminDelComments" class="hidden"></div>
 </section>
 </main>
 <script src="config.js"></script>
@@ -126,6 +134,15 @@ let model = null, botData = [], posts = [], comments = [], botIndex = 0;
 let botReplies = 0;
 let botPollTimer = null;
 let botPolling = false;
+// Antrean berurutan untuk semua balasan bot: dua pemicu yang bersamaan tidak
+// boleh saling menimpa daftar balasan (BOT_REPLIED_STORE / BOT_USED_STORE).
+let botQueue = Promise.resolve();
+// render() tidak boleh mematikan bot: satu kegagalan tampil tidak boleh
+// menggagalkan pemicu balasan maupun polling. Semua pemanggil render memakai
+// safeRender() ini.
+function safeRender(){
+  try{ render(); }catch(e){ try{ botLog("Gagal menampilkan forum: "+e.message); }catch(_){} }
+}
 const botPending = new Set();
 let autoComment = localStorage.getItem(BOT_AUTO_STORE) !== "off";
 function loadReplied(){
@@ -138,7 +155,7 @@ function updateBotStatus(){
   if(b) b.textContent = autoComment ? "Auto-komen: ON" : "Auto-komen: OFF";
 }
 function botLog(msg){
-  const el=document.getElementById("botLog"); if(el) el.textContent = msg;
+  const el=document.getElementById("botLog"); if(el) el.textContent = "Bot " + new Date().toLocaleTimeString("id-ID") + " — " + msg;
 }
 function getKey(){
   const embedded = (typeof window!=="undefined" && window.SUPABASE_ANON_KEY) ? String(window.SUPABASE_ANON_KEY).trim() : "";
@@ -204,12 +221,19 @@ async function loadAll(){
     const b=await fetch("bot_comments.json"); botData=await b.json();
   }catch(e){ botData=[]; }
   botIndex=parseInt(localStorage.getItem(BOT_STORE)||"0",10)||0;
+  // Polling HARUS jalan apa pun yang terjadi di bawah ini. Dulu startBotPolling()
+  // dipanggil paling akhir, setelah render() — jadi satu kegagalan render saat
+  // muat membuat polling tidak pernah jalan dan bot diam selamanya.
+  startBotPolling();
   if(isOnline()){
-    try{
-      posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc");
-      comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc");
-    }catch(e){
-      alert("Gagal memuat dari Supabase: "+e.message+". Beralih ke mode lokal.");
+    // Muat post dan komentar masing-masing dengan try sendiri: gagal di satu
+    // sisi tidak boleh membuang data sisi lain yang berhasil dimuat.
+    let loadFailed=false;
+    try{ posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc"); }
+    catch(e){ loadFailed=true; botLog("Gagal memuat post dari Supabase: "+e.message); }
+    try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }
+    catch(e){ loadFailed=true; botLog("Gagal memuat komentar dari Supabase: "+e.message); }
+    if(loadFailed && !posts.length && !comments.length){
       const l=loadLocal(); posts=l.posts; comments=l.comments;
     }
   } else {
@@ -217,9 +241,8 @@ async function loadAll(){
   }
   botReplies=comments.filter(function(c){ return c.author==="BotSimulasi"; }).length;
   updateBotStatus();
-  render();
-  maybeAutoReplyOnLoad();
-  startBotPolling();
+  safeRender();
+  try{ maybeAutoReplyOnLoad(); }catch(e){ botLog("Auto-balas saat muat gagal: "+e.message); }
 }
 function unrepliedPosts(){
   const replied=loadReplied();
@@ -253,17 +276,22 @@ async function pollBotReplies(){
   botPolling=true;
   try{
     if(isOnline()){
-      try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }catch(e){}
-      try{ posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc"); }catch(e){}
-      render();
+      try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }catch(e){ botLog("Polling: gagal memuat komentar: "+e.message); }
+      try{ posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc"); }catch(e){ botLog("Polling: gagal memuat post: "+e.message); }
     }
-    const pending=unrepliedPosts();
+    // render tidak boleh menggagalkan loop balasan: tampilkan sebisanya,
+    // lalu tetap proses SEMUA post yang belum dibalas dari data di memori.
+    safeRender();
+    let pending=[];
+    try{ pending=unrepliedPosts(); }catch(e){ botLog("Polling: gagal mencari post tanpa balasan: "+e.message); return; }
     if(!pending.length) return;
     const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
     for(let i=0;i<pending.length;i++){
       if(!autoComment) break;
-      await new Promise(function(res){ setTimeout(res, i===0?0:delay); });
-      await botReplyToPost(pending[i].id);
+      try{
+        await new Promise(function(res){ setTimeout(res, i===0?0:delay); });
+        await botReplyToPost(pending[i].id);
+      }catch(e){ botLog("Polling: gagal membalas post "+String(pending[i].id).slice(0,8)+": "+e.message); }
     }
   }finally{ botPolling=false; }
 }
@@ -307,6 +335,48 @@ function render(){
     d.innerHTML='<b>Komentar TOXIC '+Math.round((c.toxic_score||0)*100)+'%</b><p>'+escapeHtml(c.text||"")+'</p><button class="btn danger small" onclick="deleteComment(\''+c.id+'\')">Hapus</button><button class="btn secondary small" onclick="restoreComment(\''+c.id+'\')">Pulihkan</button>';
     mod.appendChild(d);
   });
+  renderAdminDeleteLists();
+}
+// Menu hapus di Admin: "Hapus Postingan" dan "Hapus Komentar".
+// Dua tombol yang membuka/menutup daftarnya masing-masing.
+let delListOpen={posts:false,comments:false};
+function toggleDelList(which){
+  delListOpen[which]=!delListOpen[which];
+  const id=which==="posts"?"adminDelPosts":"adminDelComments";
+  const el=document.getElementById(id);
+  if(el) el.classList.toggle("hidden", !delListOpen[which]);
+  if(delListOpen[which]) renderAdminDeleteLists();
+}
+function renderAdminDeleteLists(){
+  const boxP=document.getElementById("adminDelPosts");
+  if(boxP && delListOpen.posts){
+    boxP.innerHTML="";
+    if(!posts.length) boxP.innerHTML='<div class="card"><p class="muted">Belum ada postingan.</p></div>';
+    posts.forEach(function(p){
+      const d=document.createElement("div"); d.className="card";
+      d.innerHTML='<b>'+escapeHtml(p.title||"(tanpa judul)")+'</b> <span class="badge '+(p.is_toxic?"toxic":"aman")+'">'+(p.is_toxic?"TOXIC ":"Aman ")+Math.round((p.toxic_score||0)*100)+'%</span><p class="muted">oleh '+escapeHtml(p.author||"Anonim")+'</p><button class="btn danger small" onclick="confirmDeletePost(\''+p.id+'\')">Hapus</button>';
+      boxP.appendChild(d);
+    });
+  }
+  const boxC=document.getElementById("adminDelComments");
+  if(boxC && delListOpen.comments){
+    boxC.innerHTML="";
+    if(!comments.length) boxC.innerHTML='<div class="card"><p class="muted">Belum ada komentar.</p></div>';
+    comments.forEach(function(c){
+      const post=posts.find(function(p){ return String(p.id)===String(c.post_id); });
+      const d=document.createElement("div"); d.className="card";
+      d.innerHTML='<p>'+escapeHtml(c.text||"")+'</p><p class="muted">oleh '+escapeHtml(c.author||"Anonim")+' • di post: '+escapeHtml(post?(post.title||"(tanpa judul)"):"(post tidak ditemukan)")+'</p><span class="badge '+(c.is_toxic?"toxic":"aman")+'">'+(c.is_toxic?"TOXIC ":"Aman ")+Math.round((c.toxic_score||0)*100)+'%</span> <button class="btn danger small" onclick="confirmDeleteComment(\''+c.id+'\')">Hapus</button>';
+      boxC.appendChild(d);
+    });
+  }
+}
+function confirmDeletePost(id){
+  if(confirm("Hapus postingan ini? Komentar di postingan ini ikut terhapus.")) deletePost(id);
+}
+function confirmDeleteComment(id){
+  const c=comments.find(function(x){ return String(x.id)===String(id); });
+  const snippet=c?String(c.text||"").slice(0,80):"";
+  if(confirm("Hapus komentar ini?"+(snippet?"\n\n\""+snippet+"\"":""))) deleteComment(id);
 }
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 function showTab(t){
@@ -330,8 +400,11 @@ async function checkAndPost(){
   } else {
     row.id="local-"+Date.now(); row.created_at=new Date().toISOString(); row._local=true; posts.unshift(row); saveLocal(); newPostId=row.id;
   }
-  document.getElementById("postTitle").value=""; document.getElementById("postBody").value=""; render();
+  document.getElementById("postTitle").value=""; document.getElementById("postBody").value="";
+  // Jadwalkan balasan bot DULU, sebelum render — jangan biarkan kegagalan
+  // render menelan pemicu bot untuk post ini.
   if(newPostId) scheduleBotReply(newPostId);
+  safeRender();
 }
 function scheduleBotReply(postId){
   if(!autoComment){ botLog("Auto-komen OFF — bot tidak membalas postingan ini. Nyalakan Auto-komen atau tekan 'Minta bot komen'."); return; }
@@ -343,7 +416,15 @@ function requestBotComment(postId){
   if(hasBotComment(postId)){ alert("Bot sudah mengomentari post ini."); return; }
   botReplyToPost(postId);
 }
-async function botReplyToPost(postId){
+// Semua balasan bot lewat satu antrean berurutan (botQueue): pemicu yang
+// datang bersamaan (timer 2 detik + polling 5 detik + tombol manual) tidak
+// lagi berjalan bersamaan dan saling menimpa daftar balasan.
+function botReplyToPost(postId){
+  postId=String(postId);
+  botQueue = botQueue.then(function(){ return botReplyToPostInner(postId); }).catch(function(e){ botLog("Bot gagal membalas: "+(e && e.message ? e.message : e)); });
+  return botQueue;
+}
+async function botReplyToPostInner(postId){
   postId=String(postId);
   if(!botData.length){ alert("Data bot belum termuat (bot_comments.json)."); return; }
   if(botPending.has(postId)) return;
@@ -363,6 +444,10 @@ async function botReplyToPost(postId){
       const row=saved[0]||Object.assign({id:"tmp-"+Date.now(),created_at:new Date().toISOString()},crow);
       if(String(row.post_id)!==postId) row.post_id=postId;
       comments.unshift(row);
+      // Ambil ulang komentar dari server bila memungkinkan, supaya state
+      // memakai baris asli (bukan baris tmp-) walau PostgREST tidak
+      // mengembalikan representasi insert.
+      try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }catch(e){}
     } else {
       crow.id="local-"+Date.now(); crow.created_at=new Date().toISOString(); crow._local=true; comments.unshift(crow); saveLocal();
     }
@@ -372,7 +457,8 @@ async function botReplyToPost(postId){
     const replied2=loadReplied();
     if(replied2.indexOf(postId)===-1){ replied2.push(postId); saveReplied(replied2); }
     botReplies++; updateBotStatus();
-    render();
+    botLog("Bot membalas post "+postId.slice(0,8)+" — total balasan bot: "+botReplies);
+    safeRender();
   }catch(e){ botLog("Bot gagal membalas: "+e.message); return; }
   finally{ botPending.delete(postId); }
 }
@@ -394,23 +480,23 @@ async function addComment(postId){
   } else {
     row.id="local-"+Date.now(); row.created_at=new Date().toISOString(); row._local=true; comments.unshift(row); saveLocal();
   }
-  render();
+  safeRender();
 }
 async function deletePost(id){
   if(isOnline() && !String(id).startsWith("local-")){ try{ await sbDelete("/rest/v1/forum_posts?id=eq."+encodeURIComponent(id)); }catch(e){ alert(e.message); return; } }
-  posts=posts.filter(p=>String(p.id)!==String(id)); comments=comments.filter(c=>String(c.post_id)!==String(id)); saveLocal(); render();
+  posts=posts.filter(p=>String(p.id)!==String(id)); comments=comments.filter(c=>String(c.post_id)!==String(id)); saveLocal(); safeRender();
 }
 async function deleteComment(id){
   if(isOnline() && !String(id).startsWith("local-")){ try{ await sbDelete("/rest/v1/forum_comments?id=eq."+encodeURIComponent(id)); }catch(e){ alert(e.message); return; } }
-  comments=comments.filter(c=>String(c.id)!==String(id)); saveLocal(); render();
+  comments=comments.filter(c=>String(c.id)!==String(id)); saveLocal(); safeRender();
 }
 async function restorePost(id){
   if(isOnline() && !String(id).startsWith("local-")){ try{ await sbPatch("/rest/v1/forum_posts?id=eq."+id,{is_toxic:false,toxic_score:0}); }catch(e){ alert(e.message); return; } }
-  const p=posts.find(x=>x.id===id); if(p){ p.is_toxic=false; p.toxic_score=0; } saveLocal(); render();
+  const p=posts.find(x=>x.id===id); if(p){ p.is_toxic=false; p.toxic_score=0; } saveLocal(); safeRender();
 }
 async function restoreComment(id){
   if(isOnline() && !String(id).startsWith("local-")){ try{ await sbPatch("/rest/v1/forum_comments?id=eq."+id,{is_toxic:false,toxic_score:0}); }catch(e){ alert(e.message); return; } }
-  const c=comments.find(x=>x.id===id); if(c){ c.is_toxic=false; c.toxic_score=0; } saveLocal(); render();
+  const c=comments.find(x=>x.id===id); if(c){ c.is_toxic=false; c.toxic_score=0; } saveLocal(); safeRender();
 }
 loadAll();
 </script>
