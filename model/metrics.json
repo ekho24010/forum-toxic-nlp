@@ -1,0 +1,19 @@
+{
+  "n_train": 786,
+  "n_test": 197,
+  "accuracy": 0.7766,
+  "f1_macro": 0.7766,
+  "precision_macro": 0.7768,
+  "recall_macro": 0.7767,
+  "auc_roc": 0.853,
+  "confusion_matrix": [
+    [
+      77,
+      21
+    ],
+    [
+      23,
+      76
+    ]
+  ]
+}

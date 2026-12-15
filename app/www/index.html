@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Forum Toxic — Deteksi Toxic Comment</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f4f6f8;color:#111827}
+header{background:#111827;color:#fff;padding:16px;display:flex;align-items:center;gap:12px}
+header h1{margin:0;font-size:22px}
+header .logo{width:48px;height:48px;border-radius:12px;flex:0 0 auto}
+header p{margin:6px 0 0;color:#d1d5db;font-size:14px}
+.stats{display:flex;gap:8px;padding:12px;flex-wrap:wrap}
+.stat{flex:1;min-width:100px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px;text-align:center}
+.stat b{display:block;font-size:22px}
+.stat span{font-size:12px;color:#6b7280}
+nav{display:flex;gap:8px;padding:0 12px 12px}
+nav button{flex:1;min-height:44px;border:1px solid #d1d5db;background:#fff;border-radius:10px;font-size:15px;font-weight:600}
+nav button.active{background:#111827;color:#fff}
+main{padding:0 12px 32px;max-width:900px;margin:0 auto}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;margin:10px 0}
+label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+input,textarea,select{width:100%;min-height:44px;border:1px solid #d1d5db;border-radius:10px;padding:10px;font-size:15px;font-family:inherit}
+textarea{min-height:90px}
+button{cursor:pointer}
+.btn{min-height:44px;border:0;border-radius:10px;padding:10px 16px;font-size:15px;font-weight:700;background:#111827;color:#fff;width:100%;margin-top:10px}
+.btn.secondary{background:#fff;color:#111827;border:1px solid #111827}
+.btn.danger{background:#b91c1c}
+.btn.small{width:auto;padding:8px 12px;min-height:44px;margin:4px 4px 0 0}
+.badge{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:700;margin-left:6px}
+.badge.toxic{background:#fee2e2;color:#991b1b}
+.badge.aman{background:#dcfce7;color:#166534}
+.badge.bot{background:#dbeafe;color:#1e40af}
+.badge.lokal{background:#fef3c7;color:#92400e}
+.muted{color:#6b7280;font-size:13px}
+.toxic-text{color:#b91c1c;font-weight:700}
+.notice{background:#fffbeb;border:1px solid #f59e0b;border-radius:12px;padding:12px;margin:10px 0}
+.hidden{display:none}
+.post-title{font-size:17px;font-weight:700;margin:0}
+.comment{border-top:1px solid #e5e7eb;padding:10px 0}
+.score{font-size:13px;color:#374151}
+</style>
+</head>
+<body>
+<header>
+<img class="logo" src="logo-f.svg" alt="Logo Forum Toxic — huruf F sambung" width="48" height="48">
+<h1>Forum Toxic</h1>
+</header>
+<div class="stats">
+<div class="stat"><b id="statPosts">0</b><span>Total Post</span></div>
+<div class="stat"><b id="statComments">0</b><span>Total Komentar</span></div>
+<div class="stat"><b id="statToxic">0%</b><span>% Toxic</span></div>
+</div>
+<nav>
+<button id="tabForum" class="active" onclick="showTab('forum')">Forum</button>
+<button id="tabAdmin" onclick="showTab('admin')">Admin</button>
+</nav>
+<main>
+<section id="view-forum">
+<div class="card">
+<h2 style="margin:0">Buat Post Baru</h2>
+<label>Nama penulis</label><input id="postAuthor" placeholder="Anonim" value="Anonim">
+<label>Judul</label><input id="postTitle" placeholder="Judul post">
+<label>Isi post</label><textarea id="postBody" placeholder="Tulis isi post di sini..."></textarea>
+<div id="postPreview" class="score"></div>
+<button class="btn" onclick="checkAndPost()">Cek Toxic &amp; Kirim Post</button>
+</div>
+<div id="posts"></div>
+</section>
+<section id="view-admin" class="hidden">
+<div class="card">
+<h2 style="margin:0">Bot Auto-Komen</h2>
+<label>Jeda balasan bot (detik)</label>
+<select id="botDelay"><option value="2" selected>2 detik</option><option value="5">5 detik</option></select>
+<button class="btn" id="botBtn" onclick="toggleAutoComment()">Auto-komen: ON</button>
+<button class="btn secondary" onclick="loadAll()">Muat Ulang Forum</button>
+</div>
+<div class="card"><h2 style="margin:0">Antrean Admin</h2></div>
+<div id="adminList"></div>
+</section>
+</main>
+<script src="config.js"></script>
+<script>
+const SUPABASE_URL = "https://pbpzcpvwlruekdnaqyho.supabase.co";
+const KEY_STORE = "forum.supabase_anon_key.v1";
+const LOCAL_STORE = "forum.local.v1";
+const BOT_STORE = "forum.bot_index.v1";
+const BOT_AUTO_STORE = "forum.bot_autocomment.v1";
+const BOT_REPLIED_STORE = "forum.bot_replied.v1";
+const BOT_USED_STORE = "forum.bot_used.v1";
+const BOT_STOPWORDS = ["yang","dan","di","ke","dari","untuk","dengan","ini","itu","adalah","saya","kamu","dia","mereka","kita","tidak","bukan","sudah","akan","bisa","ada","atau","juga","pada","dalam","oleh","sebagai","lebih","sangat","kalau","jika","karena","agar","supaya","anda","kami","kalian","belum","masih","pernah","harus","jangan","sampai","antara","tentang","ketika","saat","sebelum","sesudah","tanpa","tapi","tetapi","namun","lalu","kemudian","sehingga","maupun","apakah","bagaimana","kenapa","mengapa","saja","pun","kah","lah","nya","mu","ku"];
+function loadUsedBot(){ try{ return JSON.parse(localStorage.getItem(BOT_USED_STORE)||"[]"); }catch(e){ return []; } }
+function saveUsedBot(list){ localStorage.setItem(BOT_USED_STORE, JSON.stringify(list)); }
+function tokenizeKeywords(text){
+  return String(text||"").toLowerCase().replace(/[^a-z0-9\s]/g," ").split(/\s+/).filter(function(w){ return w.length>=3 && BOT_STOPWORDS.indexOf(w)===-1; });
+}
+function keywordWeight(w){ if(w.length>=8) return 3; if(w.length>=5) return 2; return 1; }
+function pickBotComment(postText){
+  const keywords=tokenizeKeywords(postText);
+  if(!botData.length) return null;
+  if(!keywords.length){
+    const idx=botIndex % botData.length;
+    return {text:botData[idx].text||"", index:idx, score:0, fallback:true};
+  }
+  const used=loadUsedBot();
+  const scored=[];
+  botData.forEach(function(item,i){
+    const tokens={};
+    tokenizeKeywords(item.text||"").forEach(function(t){ tokens[t]=1; });
+    let score=0;
+    keywords.forEach(function(k){ if(tokens[k]) score+=keywordWeight(k); });
+    if(score>0) scored.push({i:i, score:score});
+  });
+  if(!scored.length){
+    const idx=botIndex % botData.length;
+    return {text:botData[idx].text||"", index:idx, score:0, fallback:true};
+  }
+  scored.sort(function(a,b){ return b.score-a.score; });
+  const bestScore=scored[0].score;
+  const unusedBest=scored.filter(function(s){ return used.indexOf(s.i)===-1; });
+  const chosen=(unusedBest.length?unusedBest[0]:scored[0]);
+  return {text:botData[chosen.i].text||"", index:chosen.i, score:chosen.score, fallback:false};
+}
+let model = null, botData = [], posts = [], comments = [], botIndex = 0;
+let botReplies = 0;
+let botPollTimer = null;
+let botPolling = false;
+const botPending = new Set();
+let autoComment = localStorage.getItem(BOT_AUTO_STORE) !== "off";
+function loadReplied(){
+  try{ return JSON.parse(localStorage.getItem(BOT_REPLIED_STORE)||"[]"); }catch(e){ return []; }
+}
+function saveReplied(list){ localStorage.setItem(BOT_REPLIED_STORE, JSON.stringify(list)); }
+function hasBotComment(postId){ const id=String(postId); return comments.some(function(c){ return String(c.post_id)===id && c.author==="BotSimulasi"; }); }
+function updateBotStatus(){
+  const b=document.getElementById("botBtn");
+  if(b) b.textContent = autoComment ? "Auto-komen: ON" : "Auto-komen: OFF";
+}
+function botLog(msg){
+  const el=document.getElementById("botLog"); if(el) el.textContent = msg;
+}
+function getKey(){
+  const embedded = (typeof window!=="undefined" && window.SUPABASE_ANON_KEY) ? String(window.SUPABASE_ANON_KEY).trim() : "";
+  if(embedded && embedded.indexOf("PASTE_ANON_KEY") === -1) return embedded;
+  return localStorage.getItem(KEY_STORE) || "";
+}
+function isOnline(){ return !!getKey(); }
+function sigmoid(x){ return 1/(1+Math.exp(-x)); }
+function charNgrams(text){
+  const out=[];
+  text.toLowerCase().split(/\s+/).forEach(function(w){
+    if(!w) return;
+    const p=" "+w+" ";
+    [3,4,5].forEach(function(n){ for(let i=0;i<=p.length-n;i++) out.push(p.slice(i,i+n)); });
+  });
+  return out;
+}
+function toxicScore(text){
+  if(!model) return 0;
+  const idx={}; model.vocab.forEach(function(v,i){ idx[v]=i; });
+  const counts={};
+  charNgrams(text||"").forEach(function(g){ if(g in idx) counts[idx[g]]=(counts[idx[g]]||0)+1; });
+  if(!Object.keys(counts).length) return sigmoid(model.intercept);
+  const vec={}; let norm=0;
+  Object.keys(counts).forEach(function(i){ const v=counts[i]*model.idf[i]; vec[i]=v; norm+=v*v; });
+  norm=Math.sqrt(norm)||1;
+  let s=model.intercept;
+  Object.keys(vec).forEach(function(i){ s+=(vec[i]/norm)*model.coef[i]; });
+  return sigmoid(s);
+}
+function checkText(text){ const p=toxicScore(text); return {proba:p, toxic:p>=0.5}; }
+function sbHeaders(){
+  return {"apikey":getKey(),"Authorization":"Bearer "+getKey(),"Content-Type":"application/json","Prefer":"return=representation"};
+}
+async function sbGet(path){
+  const r=await fetch(SUPABASE_URL+path,{headers:sbHeaders()});
+  if(!r.ok) throw new Error("Supabase "+r.status);
+  return r.json();
+}
+async function sbPost(path,body){
+  const r=await fetch(SUPABASE_URL+path,{method:"POST",headers:sbHeaders(),body:JSON.stringify(body)});
+  if(!r.ok) throw new Error("Supabase "+r.status);
+  return r.json();
+}
+async function sbPatch(path,body){
+  const r=await fetch(SUPABASE_URL+path,{method:"PATCH",headers:sbHeaders(),body:JSON.stringify(body)});
+  if(!r.ok) throw new Error("Supabase "+r.status);
+  return r.json();
+}
+async function sbDelete(path){
+  const r=await fetch(SUPABASE_URL+path,{method:"DELETE",headers:sbHeaders()});
+  if(!r.ok) throw new Error("Supabase "+r.status);
+}
+function loadLocal(){
+  try{ return JSON.parse(localStorage.getItem(LOCAL_STORE)||'{"posts":[],"comments":[]}'); }catch(e){ return {posts:[],comments:[]}; }
+}
+function saveLocal(){ localStorage.setItem(LOCAL_STORE, JSON.stringify({posts:posts.filter(p=>p._local),comments:comments.filter(c=>c._local)})); }
+async function loadAll(){
+  try{
+    const m=await fetch("toxic_model_js.json"); model=await m.json();
+  }catch(e){ model=null; }
+  try{
+    const b=await fetch("bot_comments.json"); botData=await b.json();
+  }catch(e){ botData=[]; }
+  botIndex=parseInt(localStorage.getItem(BOT_STORE)||"0",10)||0;
+  if(isOnline()){
+    try{
+      posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc");
+      comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc");
+    }catch(e){
+      alert("Gagal memuat dari Supabase: "+e.message+". Beralih ke mode lokal.");
+      const l=loadLocal(); posts=l.posts; comments=l.comments;
+    }
+  } else {
+    const l=loadLocal(); posts=l.posts; comments=l.comments;
+  }
+  botReplies=comments.filter(function(c){ return c.author==="BotSimulasi"; }).length;
+  updateBotStatus();
+  render();
+  maybeAutoReplyOnLoad();
+  startBotPolling();
+}
+function unrepliedPosts(){
+  const replied=loadReplied();
+  return posts.filter(function(p){
+    if(p.author==="BotSimulasi") return false;
+    if(hasBotComment(p.id)) return false;
+    if(replied.indexOf(String(p.id))!==-1 && hasBotComment(p.id)) return false;
+    if(replied.indexOf(String(p.id))!==-1) return false;
+    if(botPending.has(String(p.id))) return false;
+    return true;
+  });
+}
+function maybeAutoReplyOnLoad(){
+  if(!autoComment || !botData.length) return;
+  const pending=unrepliedPosts();
+  if(!pending.length) return;
+  const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
+  pending.forEach(function(p,i){
+    setTimeout(function(){ botReplyToPost(p.id); }, delay*(i+1));
+  });
+}
+function startBotPolling(){
+  if(botPollTimer) clearInterval(botPollTimer);
+  botPollTimer=setInterval(pollBotReplies, 5000);
+}
+function stopBotPolling(){
+  if(botPollTimer){ clearInterval(botPollTimer); botPollTimer=null; }
+}
+async function pollBotReplies(){
+  if(!autoComment || !botData.length || botPolling) return;
+  botPolling=true;
+  try{
+    if(isOnline()){
+      try{ comments=await sbGet("/rest/v1/forum_comments?select=*&order=created_at.desc"); }catch(e){}
+      try{ posts=await sbGet("/rest/v1/forum_posts?select=*&order=created_at.desc"); }catch(e){}
+      render();
+    }
+    const pending=unrepliedPosts();
+    if(!pending.length) return;
+    const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
+    for(let i=0;i<pending.length;i++){
+      if(!autoComment) break;
+      await new Promise(function(res){ setTimeout(res, i===0?0:delay); });
+      await botReplyToPost(pending[i].id);
+    }
+  }finally{ botPolling=false; }
+}
+function render(){
+  const total=posts.length+comments.length;
+  const toxic=posts.filter(p=>p.is_toxic).length+comments.filter(c=>c.is_toxic).length;
+  document.getElementById("statPosts").textContent=posts.length;
+  document.getElementById("statComments").textContent=comments.length;
+  document.getElementById("statToxic").textContent= total? Math.round(toxic/total*100)+"%" : "0%";
+  const box=document.getElementById("posts"); box.innerHTML="";
+  if(!posts.length) box.innerHTML='<div class="card"><p class="muted">Belum ada post. Buat post pertama.</p></div>';
+  posts.forEach(function(p){
+    const div=document.createElement("div"); div.className="card";
+    const cs=comments.filter(c=>String(c.post_id)===String(p.id));
+    const badge=p.is_toxic?'<span class="badge toxic">TOXIC '+Math.round((p.toxic_score||0)*100)+'%</span>':'<span class="badge aman">Aman '+Math.round((p.toxic_score||0)*100)+'% toxic</span>';
+    const botBadge=p.author==="BotSimulasi"?'<span class="badge bot">BOT</span>':"";
+    const lok=p._local?'<span class="badge lokal">Lokal</span>':"";
+    div.innerHTML='<p class="post-title">'+escapeHtml(p.title||"(tanpa judul)")+'</p>'
+      +'<p class="muted">oleh '+escapeHtml(p.author||"Anonim")+' • '+escapeHtml((p.created_at||"").slice(0,19).replace("T"," "))+' '+badge+botBadge+lok+'</p>'
+      +'<p>'+escapeHtml(p.body||"")+'</p>'
+      +'<div>'+cs.map(function(c){
+        const cb=c.is_toxic?'<span class="badge toxic">TOXIC '+Math.round((c.toxic_score||0)*100)+'%</span>':'<span class="badge aman">Aman '+Math.round((c.toxic_score||0)*100)+'% toxic</span>';
+        const bb=c.author==="BotSimulasi"?'<span class="badge bot">BOT</span>':"";
+        return '<div class="comment"><b>'+escapeHtml(c.author||"Anonim")+'</b> '+cb+bb+'<br><span>'+escapeHtml(c.text||"")+'</span><br><span class="muted">'+escapeHtml((c.created_at||"").slice(0,19).replace("T"," "))+'</span></div>';
+      }).join("")+'</div>'
+      +'<label>Komentar</label><input id="c-'+p.id+'" placeholder="Tulis komentar...">'
+      +'<button class="btn" onclick="addComment(\''+p.id+'\')">Cek Toxic &amp; Kirim Komentar</button>'
+      +(hasBotComment(p.id) ? '' : '<button class="btn secondary" onclick="requestBotComment(\''+p.id+'\')">Minta bot komen</button>');
+    box.appendChild(div);
+  });
+  const mod=document.getElementById("adminList"); mod.innerHTML="";
+  const toxicPosts=posts.filter(p=>p.is_toxic), toxicComments=comments.filter(c=>c.is_toxic);
+  if(!toxicPosts.length && !toxicComments.length) mod.innerHTML='<div class="card"><p class="muted">Tidak ada item toxic. Antrean admin kosong.</p></div>';
+  toxicPosts.forEach(function(p){
+    const d=document.createElement("div"); d.className="card";
+    d.innerHTML='<b>Post TOXIC '+Math.round((p.toxic_score||0)*100)+'%</b><p>'+escapeHtml((p.title||"")+" — "+(p.body||""))+'</p><button class="btn danger small" onclick="deletePost(\''+p.id+'\')">Hapus</button><button class="btn secondary small" onclick="restorePost(\''+p.id+'\')">Pulihkan</button>';
+    mod.appendChild(d);
+  });
+  toxicComments.forEach(function(c){
+    const d=document.createElement("div"); d.className="card";
+    d.innerHTML='<b>Komentar TOXIC '+Math.round((c.toxic_score||0)*100)+'%</b><p>'+escapeHtml(c.text||"")+'</p><button class="btn danger small" onclick="deleteComment(\''+c.id+'\')">Hapus</button><button class="btn secondary small" onclick="restoreComment(\''+c.id+'\')">Pulihkan</button>';
+    mod.appendChild(d);
+  });
+}
+function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function showTab(t){
+  ["forum","admin"].forEach(function(x){
+    document.getElementById("view-"+x).classList.toggle("hidden", x!==t);
+    document.getElementById("tab"+(x==="forum"?"Forum":"Admin")).classList.toggle("active", x===t);
+  });
+}
+async function checkAndPost(){
+  const author=document.getElementById("postAuthor").value.trim()||"Anonim";
+  const title=document.getElementById("postTitle").value.trim();
+  const body=document.getElementById("postBody").value.trim();
+  if(!body){ alert("Isi post masih kosong."); return; }
+  const r=checkText(title+" "+body);
+  document.getElementById("postPreview").textContent=(r.toxic?"TOXIC ":"Aman ")+"— skor toxic "+Math.round(r.proba*100)+"%";
+  const row={author:author,title:title,body:body,is_toxic:r.toxic,toxic_score:+r.proba.toFixed(4)};
+  let newPostId=null;
+  if(isOnline()){
+    try{ const saved=await sbPost("/rest/v1/forum_posts",row); const s=saved[0]||Object.assign({id:"tmp-"+Date.now(),created_at:new Date().toISOString()},row); posts.unshift(s); newPostId=s.id; }
+    catch(e){ alert("Gagal simpan ke Supabase: "+e.message); return; }
+  } else {
+    row.id="local-"+Date.now(); row.created_at=new Date().toISOString(); row._local=true; posts.unshift(row); saveLocal(); newPostId=row.id;
+  }
+  document.getElementById("postTitle").value=""; document.getElementById("postBody").value=""; render();
+  if(newPostId) scheduleBotReply(newPostId);
+}
+function scheduleBotReply(postId){
+  if(!autoComment){ botLog("Auto-komen OFF — bot tidak membalas postingan ini. Nyalakan Auto-komen atau tekan 'Minta bot komen'."); return; }
+  const delay=(parseInt((document.getElementById("botDelay")||{}).value,10)||2)*1000;
+  botLog("Bot akan membalas postinganmu dalam "+(delay/1000)+" detik...");
+  setTimeout(function(){ botReplyToPost(postId); }, delay);
+}
+function requestBotComment(postId){
+  if(hasBotComment(postId)){ alert("Bot sudah mengomentari post ini."); return; }
+  botReplyToPost(postId);
+}
+async function botReplyToPost(postId){
+  postId=String(postId);
+  if(!botData.length){ alert("Data bot belum termuat (bot_comments.json)."); return; }
+  if(botPending.has(postId)) return;
+  if(hasBotComment(postId)) return;
+  const replied=loadReplied();
+  if(replied.indexOf(postId)!==-1) return;
+  botPending.add(postId);
+  try{
+    const post=posts.find(function(x){ return String(x.id)===postId; });
+    const picked=pickBotComment(post ? ((post.title||"")+" "+(post.body||"")) : "");
+    if(!picked){ botPending.delete(postId); return; }
+    const text=picked.text||"";
+    const r=checkText(text);
+    const crow={post_id:postId,author:"BotSimulasi",text:text,is_toxic:r.toxic,toxic_score:+r.proba.toFixed(4)};
+    if(isOnline()){
+      const saved=await sbPost("/rest/v1/forum_comments",crow);
+      const row=saved[0]||Object.assign({id:"tmp-"+Date.now(),created_at:new Date().toISOString()},crow);
+      if(String(row.post_id)!==postId) row.post_id=postId;
+      comments.unshift(row);
+    } else {
+      crow.id="local-"+Date.now(); crow.created_at=new Date().toISOString(); crow._local=true; comments.unshift(crow); saveLocal();
+    }
+    if(picked.fallback){ botIndex++; localStorage.setItem(BOT_STORE,String(botIndex)); }
+    const used=loadUsedBot();
+    if(used.indexOf(picked.index)===-1){ used.push(picked.index); if(used.length>=botData.length) used.splice(0, used.length-botData.length+1); saveUsedBot(used); }
+    const replied2=loadReplied();
+    if(replied2.indexOf(postId)===-1){ replied2.push(postId); saveReplied(replied2); }
+    botReplies++; updateBotStatus();
+    render();
+  }catch(e){ botLog("Bot gagal membalas: "+e.message); return; }
+  finally{ botPending.delete(postId); }
+}
+function toggleAutoComment(){
+  autoComment=!autoComment;
+  localStorage.setItem(BOT_AUTO_STORE, autoComment ? "on" : "off");
+  updateBotStatus();
+  if(autoComment){ maybeAutoReplyOnLoad(); startBotPolling(); pollBotReplies(); }
+  else { stopBotPolling(); }
+}
+async function addComment(postId){
+  const el=document.getElementById("c-"+postId); const text=(el.value||"").trim();
+  if(!text){ alert("Komentar masih kosong."); return; }
+  const r=checkText(text);
+  const row={post_id:postId,author:"Anonim",text:text,is_toxic:r.toxic,toxic_score:+r.proba.toFixed(4)};
+  if(isOnline()){
+    try{ const saved=await sbPost("/rest/v1/forum_comments",row); comments.unshift(saved[0]||Object.assign({id:"tmp-"+Date.now(),created_at:new Date().toISOString()},row)); }
+    catch(e){ alert("Gagal simpan ke Supabase: "+e.message); return; }
+  } else {
+    row.id="local-"+Date.now(); row.created_at=new Date().toISOString(); row._local=true; comments.unshift(row); saveLocal();
+  }
+  render();
+}
+async function deletePost(id){
+  if(isOnline() && !String(id).startsWith("local-")){ try{ await sbDelete("/rest/v1/forum_posts?id=eq."+encodeURIComponent(id)); }catch(e){ alert(e.message); return; } }
+  posts=posts.filter(p=>String(p.id)!==String(id)); comments=comments.filter(c=>String(c.post_id)!==String(id)); saveLocal(); render();
+}
+async function deleteComment(id){
+  if(isOnline() && !String(id).startsWith("local-")){ try{ await sbDelete("/rest/v1/forum_comments?id=eq."+encodeURIComponent(id)); }catch(e){ alert(e.message); return; } }
+  comments=comments.filter(c=>String(c.id)!==String(id)); saveLocal(); render();
+}
+async function restorePost(id){
+  if(isOnline() && !String(id).startsWith("local-")){ try{ await sbPatch("/rest/v1/forum_posts?id=eq."+id,{is_toxic:false,toxic_score:0}); }catch(e){ alert(e.message); return; } }
+  const p=posts.find(x=>x.id===id); if(p){ p.is_toxic=false; p.toxic_score=0; } saveLocal(); render();
+}
+async function restoreComment(id){
+  if(isOnline() && !String(id).startsWith("local-")){ try{ await sbPatch("/rest/v1/forum_comments?id=eq."+id,{is_toxic:false,toxic_score:0}); }catch(e){ alert(e.message); return; } }
+  const c=comments.find(x=>x.id===id); if(c){ c.is_toxic=false; c.toxic_score=0; } saveLocal(); render();
+}
+loadAll();
+</script>
+</body>
+</html>

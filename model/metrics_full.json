@@ -1,0 +1,26 @@
+{
+  "n_total_clean": 7036,
+  "n_used": 6916,
+  "n_outlier_removed": 120,
+  "label_dist_used": {
+    "toxic": 3837,
+    "non_toxic": 3079
+  },
+  "n_train": 5532,
+  "n_test": 1384,
+  "accuracy": 0.8035,
+  "f1_macro": 0.8023,
+  "precision_macro": 0.8016,
+  "recall_macro": 0.8046,
+  "auc_roc": 0.8794,
+  "confusion_matrix": [
+    [
+      502,
+      114
+    ],
+    [
+      158,
+      610
+    ]
+  ]
+}
